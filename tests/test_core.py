@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from kimi_auto_resume.core import (
+    RecoveryState,
+    RunResult,
+    build_kimi_command,
+    extract_session_id,
+    find_latest_session_id,
+    is_limit_error,
+    parse_reset_time,
+    recovery_loop,
+)
+
+
+NOW = datetime(2026, 7, 25, 12, 0, tzinfo=timezone.utc)
+
+
+class ParsingTests(unittest.TestCase):
+    def test_detects_english_and_chinese_limits(self):
+        self.assertTrue(is_limit_error("Rate limit reached"))
+        self.assertTrue(is_limit_error("本周期额度已用完"))
+        self.assertFalse(is_limit_error("Task completed"))
+
+    def test_extracts_current_kimi_resume_hint(self):
+        output = "To resume this session: kimi -r ses_abc123\n"
+        self.assertEqual(extract_session_id(output), "ses_abc123")
+
+    def test_parses_unix_milliseconds(self):
+        parsed = parse_reset_time("rate limit; reset_at: 1784970000000", now=NOW)
+        self.assertEqual(parsed, datetime.fromtimestamp(1784970000, timezone.utc))
+
+    def test_parses_iso_time(self):
+        parsed = parse_reset_time(
+            "quota exhausted, resets 2026-07-26T03:15:00+08:00",
+            now=NOW,
+        )
+        self.assertEqual(parsed.isoformat(), "2026-07-25T19:15:00+00:00")
+
+    def test_parses_clock_and_moves_to_tomorrow(self):
+        parsed = parse_reset_time("You've hit your limit · resets 9am", now=NOW)
+        self.assertEqual(parsed, datetime(2026, 7, 26, 9, 0, tzinfo=timezone.utc))
+
+    def test_parses_duration(self):
+        parsed = parse_reset_time("Please try again after 2h 30m", now=NOW)
+        self.assertEqual(parsed, NOW + timedelta(hours=2, minutes=30))
+
+    def test_finds_latest_session_for_resolved_workdir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "kimi-home"
+            home.mkdir()
+            workdir = Path(directory) / "project"
+            workdir.mkdir()
+            (home / "session_index.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"sessionId": "old", "workDir": str(workdir)}),
+                        "{broken",
+                        json.dumps({"sessionId": "other", "workDir": "/tmp/other"}),
+                        json.dumps({"sessionId": "new", "workDir": str(workdir.resolve())}),
+                    ]
+                )
+            )
+            self.assertEqual(
+                find_latest_session_id(str(workdir), kimi_home=home),
+                "new",
+            )
+
+
+class RecoveryLoopTests(unittest.TestCase):
+    def test_successful_summary_mentioning_quota_is_not_retried(self):
+        calls = []
+        waits = []
+
+        def runner(command, *, workdir):
+            calls.append(list(command))
+            return RunResult(
+                0,
+                "The task was interrupted by quota limits, then completed successfully.",
+                "ses_completed",
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            code = recovery_loop(
+                RecoveryState(directory, "finish it", "continue"),
+                state_path=state_path,
+                kimi_binary="kimi",
+                extra_args=(),
+                max_resumes=2,
+                fallback_wait_seconds=60,
+                buffer_seconds=0,
+                runner=runner,
+                sleeper=lambda *args, **kwargs: waits.append(args),
+                session_finder=lambda _: None,
+                now=lambda: NOW,
+            )
+            saved = json.loads(state_path.read_text())
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(waits, [])
+        self.assertEqual(saved["status"], "completed")
+        self.assertIsNone(saved["reset_at"])
+
+    def test_uses_exact_session_and_resumes_after_limit(self):
+        calls: list[list[str]] = []
+        results = iter(
+            [
+                RunResult(
+                    1,
+                    "Usage limit reached; retry after 1s\n"
+                    "To resume this session: kimi -r ses_exact\n",
+                    "ses_exact",
+                ),
+                RunResult(0, "done\nTo resume this session: kimi -r ses_exact\n", "ses_exact"),
+            ]
+        )
+
+        def runner(command, *, workdir):
+            calls.append(list(command))
+            return next(results)
+
+        waits = []
+
+        def sleeper(reset, *, buffer_seconds):
+            waits.append((reset, buffer_seconds))
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state = RecoveryState(
+                workdir=directory,
+                prompt="build it",
+                resume_prompt="continue safely",
+            )
+            code = recovery_loop(
+                state,
+                state_path=state_path,
+                kimi_binary="kimi",
+                extra_args=("--model", "kimi-code"),
+                max_resumes=2,
+                fallback_wait_seconds=60,
+                buffer_seconds=3,
+                runner=runner,
+                sleeper=sleeper,
+                session_finder=lambda _: None,
+                now=lambda: NOW,
+            )
+            saved = json.loads(state_path.read_text())
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            calls[0],
+            ["kimi", "--model", "kimi-code", "--prompt", "build it"],
+        )
+        self.assertEqual(
+            calls[1],
+            [
+                "kimi",
+                "--session",
+                "ses_exact",
+                "--model",
+                "kimi-code",
+                "--prompt",
+                "continue safely",
+            ],
+        )
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(saved["attempts"], 1)
+
+    def test_command_does_not_use_yolo_by_default(self):
+        command = build_kimi_command("kimi", "continue", "ses_1")
+        self.assertNotIn("--yolo", command)
+        self.assertEqual(command, ["kimi", "--session", "ses_1", "--prompt", "continue"])
+
+    def test_restored_wait_is_honored_before_resume(self):
+        events = []
+
+        def sleeper(reset, *, buffer_seconds):
+            events.append(("wait", reset, buffer_seconds))
+
+        def runner(command, *, workdir):
+            events.append(("run", list(command)))
+            return RunResult(0, "done", "ses_saved")
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state = RecoveryState(
+                workdir=directory,
+                prompt="initial",
+                resume_prompt="continue",
+                session_id="ses_saved",
+                reset_at=(NOW + timedelta(hours=1)).timestamp(),
+                attempts=1,
+                status="waiting",
+            )
+            code = recovery_loop(
+                state,
+                state_path=state_path,
+                kimi_binary="kimi",
+                extra_args=(),
+                max_resumes=2,
+                fallback_wait_seconds=60,
+                buffer_seconds=5,
+                runner=runner,
+                sleeper=sleeper,
+                session_finder=lambda _: None,
+                now=lambda: NOW,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(events[0][0], "wait")
+        self.assertEqual(events[1][0], "run")
+
+    def test_limit_without_output_hint_uses_local_session_index(self):
+        results = iter(
+            [
+                RunResult(1, "403 You've reached your usage limit", None),
+                RunResult(0, "done", None),
+            ]
+        )
+        commands = []
+
+        def runner(command, *, workdir):
+            commands.append(list(command))
+            return next(results)
+
+        with tempfile.TemporaryDirectory() as directory:
+            code = recovery_loop(
+                RecoveryState(directory, "initial", "resume"),
+                state_path=Path(directory) / "state.json",
+                kimi_binary="kimi",
+                extra_args=(),
+                max_resumes=1,
+                fallback_wait_seconds=60,
+                buffer_seconds=0,
+                runner=runner,
+                sleeper=lambda *args, **kwargs: None,
+                session_finder=lambda _: "session_from_index",
+                now=lambda: NOW,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(commands[1][0:3], ["kimi", "--session", "session_from_index"])
+
+
+if __name__ == "__main__":
+    unittest.main()

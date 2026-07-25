@@ -1,0 +1,8 @@
+This project was designed with reference to:
+
+- MoonshotAI/kimi-code (MIT), especially its documented session-resume and
+  non-interactive prompt behavior.
+- terryso/claude-auto-resume (MIT), especially the general pattern of detecting
+  a usage-limit message, waiting until reset, and retrying.
+
+No source file from either project is vendored here.
