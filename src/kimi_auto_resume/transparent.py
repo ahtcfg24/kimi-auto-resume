@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import os
 import math
+import os
 import re
 import shlex
 import shutil
@@ -9,9 +9,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Sequence
 
 from .core import (
     RecoveryState,
@@ -21,7 +21,6 @@ from .core import (
     recovery_loop,
     transient_wait_seconds,
 )
-
 
 PASSTHROUGH_COMMANDS = {
     "acp",

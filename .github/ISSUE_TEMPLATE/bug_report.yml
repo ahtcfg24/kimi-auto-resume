@@ -1,0 +1,62 @@
+name: Bug report
+description: Report reproducible behavior that looks incorrect.
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for helping improve kimi-auto-resume. Remove credentials and private session content from all logs.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Run ...
+        2. Wait for ...
+        3. See ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: kimi-auto-resume version
+      placeholder: Output of kimi-auto-resume --version
+    validations:
+      required: true
+  - type: input
+    id: kimi-version
+    attributes:
+      label: Kimi Code version
+      placeholder: Output of kimi --version
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: Include relevant terminal output or monitor.log excerpts after removing secrets, paths, and private content.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Safety check
+      options:
+        - label: I removed credentials, tokens, and private session or repository content.
+          required: true

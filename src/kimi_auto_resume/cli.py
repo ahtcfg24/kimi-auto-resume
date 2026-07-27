@@ -12,7 +12,6 @@ from . import __version__
 from .core import RecoveryState, recovery_loop
 from .shell_integration import install_shell_integration, uninstall_shell_integration
 
-
 DEFAULT_RESUME_PROMPT = (
     "Continue the interrupted task from exactly where it stopped. "
     "Inspect the existing session and working tree first, do not repeat completed work, "

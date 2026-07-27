@@ -9,12 +9,11 @@ import subprocess
 import sys
 import time
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
 
 USAGE_LIMIT_MARKERS = (
     "usage limit",
@@ -94,7 +93,7 @@ class RecoveryState:
     last_output: str = ""
 
     @classmethod
-    def load(cls, path: Path) -> "RecoveryState":
+    def load(cls, path: Path) -> RecoveryState:
         return cls(**json.loads(path.read_text(encoding="utf-8")))
 
     def save(self, path: Path) -> None:

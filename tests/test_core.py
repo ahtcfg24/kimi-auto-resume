@@ -21,7 +21,6 @@ from kimi_auto_resume.core import (
     transient_wait_seconds,
 )
 
-
 NOW = datetime(2026, 7, 25, 12, 0, tzinfo=timezone.utc)
 
 

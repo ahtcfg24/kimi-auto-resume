@@ -6,7 +6,6 @@ import os
 import sys
 from pathlib import Path
 
-
 counter_path = Path(os.environ["FAKE_KIMI_COUNTER"])
 count = int(counter_path.read_text() if counter_path.exists() else "0") + 1
 counter_path.write_text(str(count))

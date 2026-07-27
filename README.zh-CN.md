@@ -6,6 +6,9 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+[安装](#30-秒安装) · [使用](#开始使用) · [故障排查](#故障排查) ·
+[参与贡献](CONTRIBUTING.md) · [更新记录](CHANGELOG.md)
+
 > Kimi 写到一半没额度了？不用守着重试。让它到时间后自动回来，继续原来的会话。
 
 ## 它解决什么问题？
@@ -36,6 +39,7 @@ Kimi 正在工作 → 检测到限制 → 等待额度恢复 → 继续同一个
 需要 Python 3.10+、`tmux`，并且已经安装、登录了
 [Kimi Code](https://github.com/MoonshotAI/kimi-code)。macOS 可运行 `brew install tmux`，
 Debian/Ubuntu 可运行 `sudo apt install tmux`。
+透明 shell 集成目前支持 macOS 和 Linux 上的 zsh、bash，暂不支持原生 Windows shell。
 
 安装了 `pipx` 的话，复制粘贴这一行即可。它会安装软件包，并全局启用普通的
 `kimi` 命令：
@@ -123,6 +127,17 @@ kimi-auto-resume --resume-state
 kimi-auto-resume uninstall
 ```
 
+如果最初使用 `pipx` 安装，可以这样升级，并刷新生成的 shell 集成，使其指向最新的
+可执行文件：
+
+```sh
+pipx upgrade kimi-auto-resume
+kimi-auto-resume install
+```
+
+需要彻底移除时，先运行 `kimi-auto-resume uninstall`，再使用安装时的包管理工具卸载
+Python 软件包。
+
 如果 Kimi 没有提供恢复时间，默认等待 5 小时。已知需要等待 7 天时，可以运行：
 
 ```sh
@@ -187,16 +202,33 @@ kimi-auto-resume \
 过载检测只匹配 Kimi 失败输出末尾的终止态错误格式。代码里的普通状态码（例如
 `res.status(503)`）不会触发重试。
 
+## 故障排查
+
+- 安装完成后，`type kimi` 应显示它是一个 shell function；否则请打开新终端，或
+  source `kimi-auto-resume install` 输出的配置文件。
+- 运行 `kimi doctor` 检查底层 Kimi Code 的安装和登录状态。
+- 如果交互会话启动后没有监控，运行 `tmux -V` 确认 tmux 可用。
+- 可查看 `~/.kimi-auto-resume/monitor.log` 中的监控事件。提交 Issue 前务必删除凭据、
+  提示词、私人路径和会话内容。
+- 重复运行 `kimi-auto-resume install` 是安全的，只会替换带标记的集成区块；
+  `kimi-auto-resume uninstall` 只删除该区块。
+
+更多帮助请参阅 [SUPPORT.md](SUPPORT.md)。
+
 ## 开发与测试
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -e .
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+.venv/bin/python -m pip install -e '.[dev]'
+PYTHON_BIN=.venv/bin/python ./scripts/check.sh
 ```
 
-测试覆盖额度恢复、精确会话续接、重启后继续等待、带时区的恢复时间解析、过载退避与
-抖动，以及误触发防护。
+贡献者检查会运行代码规范检查、完整测试，以及 wheel/源码包校验。测试覆盖额度恢复、
+精确会话续接、重启后继续等待、带时区的恢复时间解析、过载退避与抖动，以及误触发防护。
+
+提交 Pull Request 前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。社区参与遵循
+[行为准则](CODE_OF_CONDUCT.md)，重要变化记录在 [CHANGELOG.md](CHANGELOG.md)，安全问题
+请按 [SECURITY.md](SECURITY.md) 私下报告。
 
 ## 许可证
 
