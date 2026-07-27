@@ -6,6 +6,10 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+[Install](#install-in-30-seconds) · [Usage](#start-using-it) ·
+[Troubleshooting](#troubleshooting) · [Contributing](CONTRIBUTING.md) ·
+[Changelog](CHANGELOG.md)
+
 > Kimi ran out of quota halfway through a task? Let it come back automatically and continue the same session.
 
 ## What problem does it solve?
@@ -36,6 +40,8 @@ It treats two failure classes differently:
 You need Python 3.10+, `tmux`, and a current, authenticated
 [Kimi Code](https://github.com/MoonshotAI/kimi-code) installation. On macOS,
 install tmux with `brew install tmux`; on Debian/Ubuntu, use `sudo apt install tmux`.
+Transparent shell integration currently supports zsh and bash on macOS and Linux.
+Native Windows shells are not yet supported.
 
 If you have `pipx`, copy and paste this line. It installs the package and enables
 the normal `kimi` command globally:
@@ -127,6 +133,17 @@ Disable transparent mode without uninstalling the Python package:
 kimi-auto-resume uninstall
 ```
 
+Upgrade an installation created with `pipx`, then refresh the generated shell
+integration so it points at the current executable:
+
+```sh
+pipx upgrade kimi-auto-resume
+kimi-auto-resume install
+```
+
+To remove everything, first run `kimi-auto-resume uninstall`, then uninstall the
+package with the same tool you used to install it.
+
 If Kimi does not provide a reset time, the default wait is five hours. If you
 know the reset takes seven days, run:
 
@@ -194,16 +211,35 @@ kimi-auto-resume --fallback-wait 604800 "Finish the task."
 
 The example above waits seven days when no reset time can be detected.
 
+## Troubleshooting
+
+- `type kimi` should report a shell function after installation. If it does not,
+  open a new terminal or source the file printed by `kimi-auto-resume install`.
+- Run `kimi doctor` to verify the underlying Kimi Code installation and login.
+- Run `tmux -V` if interactive sessions start without monitoring.
+- Inspect `~/.kimi-auto-resume/monitor.log` for sanitized monitor events. Never
+  post credentials, prompts, private paths, or session content in an issue.
+- Re-running `kimi-auto-resume install` is safe; it replaces only the marked
+  integration block. `kimi-auto-resume uninstall` removes that block.
+
+For more help, see [SUPPORT.md](SUPPORT.md).
+
 ## Development and tests
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install -e .
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+.venv/bin/python -m pip install -e '.[dev]'
+PYTHON_BIN=.venv/bin/python ./scripts/check.sh
 ```
 
-The tests cover quota recovery, exact-session resume, restart-safe waits,
+The contributor check runs linting, the full test suite, and wheel/source-package
+validation. Tests cover quota recovery, exact-session resume, restart-safe waits,
 timezone-aware reset parsing, overload backoff/jitter, and false-positive guards.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Community
+participation follows the [Code of Conduct](CODE_OF_CONDUCT.md), notable changes
+are tracked in [CHANGELOG.md](CHANGELOG.md), and security reports follow
+[SECURITY.md](SECURITY.md).
 
 ## License
 

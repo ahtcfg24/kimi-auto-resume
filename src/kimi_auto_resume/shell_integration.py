@@ -5,7 +5,6 @@ import shutil
 import sys
 from pathlib import Path
 
-
 START_MARKER = "# >>> kimi-auto-resume >>>"
 END_MARKER = "# <<< kimi-auto-resume <<<"
 

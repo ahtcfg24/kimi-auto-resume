@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/ahtcfg24/kimi-auto-resume/security/advisories/new
+    about: Report vulnerabilities privately. Do not include secrets in a public issue.
+  - name: Usage question
+    url: https://github.com/ahtcfg24/kimi-auto-resume/discussions
+    about: Ask for setup help or discuss usage ideas.
