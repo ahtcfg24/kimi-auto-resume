@@ -4,5 +4,8 @@ This project was designed with reference to:
   non-interactive prompt behavior.
 - terryso/claude-auto-resume (MIT), especially the general pattern of detecting
   a usage-limit message, waiting until reset, and retrying.
+- cheapestinference/claude-auto-retry (MIT), especially its separation of
+  subscription-limit waits from transient API-overload backoff, bounded retry
+  budgets, jitter, tail-scoped detection, and reset-boundary grace handling.
 
-No source file from either project is vendored here.
+No source file from these projects is vendored here.

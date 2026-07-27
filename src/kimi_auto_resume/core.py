@@ -1,28 +1,43 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import random
 import re
 import subprocess
 import sys
 import time
+from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
-LIMIT_MARKERS = (
+USAGE_LIMIT_MARKERS = (
     "usage limit",
-    "rate limit",
+    "session limit",
+    "weekly limit",
     "quota",
-    "limit reached",
     "hit your limit",
     "额度",
     "限额",
     "配额",
     "用量上限",
 )
+
+TRANSIENT_ERROR_PATTERNS = (
+    re.compile(r"\b(?:api\s+error|apierror)\s*:\s*(?:429|500|502|503|504|529)\b", re.I),
+    re.compile(r'"(?:type|code)"\s*:\s*"(?:overloaded_error|server_error)"', re.I),
+    re.compile(r"\b(?:overloaded_error|no healthy upstream)\b", re.I),
+    re.compile(r"temporarily limiting requests", re.I),
+)
+
+ANSI_PATTERN = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+LIVE_TAIL_LINES = 20
+RESET_GRACE = timedelta(hours=1)
 
 SESSION_PATTERNS = (
     re.compile(r"To resume this session:\s*kimi\s+(?:-r|--session)\s+([^\s]+)", re.I),
@@ -52,7 +67,7 @@ DATE_TIME_PATTERN = re.compile(
 CLOCK_PATTERN = re.compile(
     r"(?:reset(?:s|_at)?|retry(?:_at| after)?|恢复|重置|可用)"
     r"[^0-9]{0,24}"
-    r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
+    r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?",
     re.I,
 )
 
@@ -73,6 +88,8 @@ class RecoveryState:
     session_id: str | None = None
     reset_at: float | None = None
     attempts: int = 0
+    overload_attempts: int = 0
+    overload_wait_seconds: float = 0
     status: str = "running"
     last_output: str = ""
 
@@ -98,8 +115,56 @@ class RunResult:
 
 
 def is_limit_error(output: str) -> bool:
-    lowered = output.casefold()
-    return any(marker in lowered for marker in LIMIT_MARKERS)
+    lowered = _live_tail(output).casefold()
+    if "not your usage limit" in lowered:
+        return False
+    if any(marker in lowered for marker in USAGE_LIMIT_MARKERS):
+        return True
+    if any(pattern.search(lowered) for pattern in TRANSIENT_ERROR_PATTERNS):
+        return False
+    if "limit reached" in lowered:
+        return True
+    return "rate limit" in lowered and (
+        "reset" in lowered
+        or "retry after" in lowered
+        or "try again" in lowered
+        or "limit reached" in lowered
+        or re.search(r"\b40[23]\b", lowered) is not None
+    )
+
+
+def _live_tail(output: str, lines: int = LIVE_TAIL_LINES) -> str:
+    cleaned = ANSI_PATTERN.sub("", output).replace("\r", "")
+    return "\n".join(cleaned.splitlines()[-lines:])
+
+
+def is_transient_error(output: str) -> bool:
+    tail = _live_tail(output)
+    if TRANSIENT_ERROR_PATTERNS[0].search(tail):
+        return True
+    # Loose detail strings are only meaningful next to Kimi's terminal API
+    # error render. This avoids retrying quoted prose or source-code fixtures.
+    has_api_error = re.search(r"\b(?:api\s+error|apierror)\s*:", tail, re.I)
+    return bool(has_api_error) and any(
+        pattern.search(tail) for pattern in TRANSIENT_ERROR_PATTERNS[1:]
+    )
+
+
+def transient_wait_seconds(
+    attempt_index: int,
+    *,
+    backoff_seconds: Sequence[float],
+    steady_seconds: float,
+    jitter_percent: float,
+    rand: Callable[[], float] = random.random,
+) -> float:
+    base = (
+        backoff_seconds[attempt_index]
+        if attempt_index < len(backoff_seconds)
+        else steady_seconds
+    )
+    factor = 1 + (rand() * 2 - 1) * (jitter_percent / 100)
+    return max(0.0, base * factor)
 
 
 def extract_session_id(output: str) -> str | None:
@@ -124,19 +189,20 @@ def find_latest_session_id(
     target = Path(workdir).resolve()
     latest: str | None = None
     try:
-        for line in index.read_text(encoding="utf-8").splitlines():
-            try:
-                record = json.loads(line)
-                record_workdir = record.get("workDir")
-                session_id = record.get("sessionId")
-                if (
-                    isinstance(record_workdir, str)
-                    and isinstance(session_id, str)
-                    and Path(record_workdir).resolve() == target
-                ):
-                    latest = session_id
-            except (json.JSONDecodeError, OSError, TypeError):
-                continue
+        with index.open(encoding="utf-8") as records:
+            for line in records:
+                try:
+                    record = json.loads(line)
+                    record_workdir = record.get("workDir")
+                    session_id = record.get("sessionId")
+                    if (
+                        isinstance(record_workdir, str)
+                        and isinstance(session_id, str)
+                        and Path(record_workdir).resolve() == target
+                    ):
+                        latest = session_id
+                except (json.JSONDecodeError, OSError, TypeError):
+                    continue
     except OSError:
         return None
     return latest
@@ -190,7 +256,7 @@ def parse_reset_time(output: str, *, now: datetime | None = None) -> datetime | 
 
     clock = CLOCK_PATTERN.search(output)
     if clock:
-        hour, minute, period = clock.groups()
+        hour, minute, period, timezone_name = clock.groups()
         hour_value = int(hour)
         if period:
             if hour_value == 12:
@@ -198,15 +264,25 @@ def parse_reset_time(output: str, *, now: datetime | None = None) -> datetime | 
             if period.casefold() == "pm":
                 hour_value += 12
         if hour_value <= 23 and int(minute or 0) <= 59:
-            candidate = now.replace(
+            clock_timezone = now.tzinfo
+            if timezone_name:
+                try:
+                    clock_timezone = ZoneInfo(timezone_name.strip())
+                except (ValueError, ZoneInfoNotFoundError):
+                    return None
+            clock_now = now.astimezone(clock_timezone)
+            candidate = clock_now.replace(
                 hour=hour_value,
                 minute=int(minute or 0),
                 second=0,
                 microsecond=0,
             )
-            if candidate <= now:
+            difference = candidate - clock_now
+            if -RESET_GRACE < difference <= timedelta(0):
+                candidate = clock_now
+            elif candidate <= clock_now:
                 candidate += timedelta(days=1)
-            return candidate
+            return candidate.astimezone(now.tzinfo)
     return None
 
 
@@ -237,17 +313,22 @@ def run_kimi(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
     )
-    chunks: list[str] = []
+    # Keep streaming output to the terminal without retaining an unbounded task
+    # transcript in wrapper memory. Retry classification only needs the live tail.
+    chunks: deque[str] = deque(maxlen=2048)
+    session_id: str | None = None
     assert process.stdout is not None
     for line in process.stdout:
         chunks.append(line)
+        session_id = extract_session_id(line) or session_id
         sys.stdout.write(line)
         sys.stdout.flush()
     returncode = process.wait()
-    output = "".join(chunks)
-    return RunResult(returncode, output, extract_session_id(output))
+    output = "".join(chunks)[-262_144:]
+    return RunResult(returncode, output, session_id or extract_session_id(output))
 
 
 def wait_until(
@@ -274,22 +355,47 @@ def recovery_loop(
     max_resumes: int,
     fallback_wait_seconds: int,
     buffer_seconds: int,
+    overload_backoff_seconds: Sequence[float] = (30, 60, 120, 240, 300),
+    overload_steady_seconds: float = 300,
+    overload_jitter_percent: float = 15,
+    max_overload_wait_seconds: float = 7200,
     runner: Callable[..., RunResult] = run_kimi,
     sleeper: Callable[..., None] = wait_until,
     session_finder: Callable[[str], str | None] = find_latest_session_id,
     now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
+    rand: Callable[[], float] = random.random,
 ) -> int:
+    if (
+        not overload_backoff_seconds
+        or any(
+            not math.isfinite(value) or value <= 0
+            for value in overload_backoff_seconds
+        )
+        or not math.isfinite(overload_steady_seconds)
+        or overload_steady_seconds <= 0
+        or not math.isfinite(overload_jitter_percent)
+        or not 0 <= overload_jitter_percent <= 100
+        or not math.isfinite(max_overload_wait_seconds)
+        or max_overload_wait_seconds <= 0
+    ):
+        raise RuntimeError("Invalid transient-error retry configuration.")
+
     state.save(state_path)
-    if state.status == "waiting" and state.reset_at is not None:
+    if state.status in {"waiting", "overload_waiting"} and state.reset_at is not None:
         reset = datetime.fromtimestamp(state.reset_at, timezone.utc).astimezone(now().tzinfo)
         if reset > now():
             print(f"[kimi-auto-resume] Restored wait; resuming at {reset.isoformat()}.")
-            sleeper(reset, buffer_seconds=buffer_seconds)
+            restored_buffer = 0 if state.status == "overload_waiting" else buffer_seconds
+            sleeper(reset, buffer_seconds=restored_buffer)
         state.status = "running"
         state.save(state_path)
 
     while True:
-        active_prompt = state.prompt if state.attempts == 0 else state.resume_prompt
+        active_prompt = (
+            state.prompt
+            if state.attempts == 0 and state.overload_attempts == 0
+            else state.resume_prompt
+        )
         command = build_kimi_command(
             kimi_binary,
             active_prompt,
@@ -305,7 +411,9 @@ def recovery_loop(
         # A successful Kimi run is authoritative. Completed task summaries can
         # legitimately mention an earlier quota interruption, which must not
         # schedule another resume.
-        if result.returncode == 0 or not is_limit_error(result.output):
+        usage_limited = is_limit_error(result.output)
+        transient = is_transient_error(result.output)
+        if result.returncode == 0 or not (usage_limited or transient):
             state.status = "completed" if result.returncode == 0 else "failed"
             state.reset_at = None
             state.save(state_path)
@@ -315,9 +423,43 @@ def recovery_loop(
             state.status = "failed"
             state.save(state_path)
             raise RuntimeError(
-                "Detected a usage limit but could not find the Kimi session ID. "
+                "Detected a retryable failure but could not find the Kimi session ID. "
                 "Start with --session ID or use a Kimi version that prints a resume hint."
             )
+
+        # Subscription usage limits take precedence if both signals appear. API
+        # overloads are seconds-scale failures and use an independent retry budget.
+        if transient and not usage_limited:
+            wait_seconds = transient_wait_seconds(
+                state.overload_attempts,
+                backoff_seconds=overload_backoff_seconds,
+                steady_seconds=overload_steady_seconds,
+                jitter_percent=overload_jitter_percent,
+                rand=rand,
+            )
+            if state.overload_wait_seconds + wait_seconds > max_overload_wait_seconds:
+                state.status = "overload_exhausted"
+                state.reset_at = None
+                state.save(state_path)
+                raise RuntimeError(
+                    "Reached the transient-error cumulative wait limit "
+                    f"({max_overload_wait_seconds:g} seconds)."
+                )
+            state.overload_attempts += 1
+            state.overload_wait_seconds += wait_seconds
+            reset = now() + timedelta(seconds=wait_seconds)
+            state.reset_at = reset.timestamp()
+            state.status = "overload_waiting"
+            state.save(state_path)
+            print(
+                "[kimi-auto-resume] Transient API error detected; "
+                f"retrying in {wait_seconds:.1f}s (attempt {state.overload_attempts})."
+            )
+            sleeper(reset, buffer_seconds=0)
+            state.status = "running"
+            state.save(state_path)
+            continue
+
         if state.attempts >= max_resumes:
             state.status = "exhausted"
             state.save(state_path)

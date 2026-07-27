@@ -25,27 +25,37 @@ Kimi is working → limit detected → wait for reset → resume the same sessio
 Describe the task as usual. The wrapper remembers the session and recovery state,
 and can even continue waiting after the wrapper itself is restarted.
 
+It treats two failure classes differently:
+
+- Subscription limits wait until Kimi's advertised reset time.
+- Terminal API overloads (`429/500/502/503/504/529`) retry with exponential
+  backoff, jitter, and a two-hour cumulative wait cap.
+
 ## Install in 30 seconds
 
-You need Python 3.10+ and a current, authenticated
-[Kimi Code](https://github.com/MoonshotAI/kimi-code) installation.
+You need Python 3.10+, `tmux`, and a current, authenticated
+[Kimi Code](https://github.com/MoonshotAI/kimi-code) installation. On macOS,
+install tmux with `brew install tmux`; on Debian/Ubuntu, use `sudo apt install tmux`.
 
-If you have `pipx`, copy and paste this line:
+If you have `pipx`, copy and paste this line. It installs the package and enables
+the normal `kimi` command globally:
 
 ```sh
-pipx install git+https://github.com/ahtcfg24/kimi-auto-resume.git
+pipx install git+https://github.com/ahtcfg24/kimi-auto-resume.git && \
+  kimi-auto-resume install
 ```
 
-Then verify the installation:
+Open a new terminal, then verify the installation:
 
 ```sh
-kimi-auto-resume --version
+type kimi
+kimi --version
 ```
 
 Alternatively, clone the repository and install it from the project directory:
 
 ```sh
-python3 -m pip install .
+python3 -m pip install . && kimi-auto-resume install
 ```
 
 ## Let an Agent install it
@@ -55,43 +65,66 @@ Paste this into Codex, Claude Code, Kimi Code, or another terminal-capable Agent
 > Install kimi-auto-resume from this project. First confirm Python is version 3.10
 > or newer and that Kimi Code is installed and authenticated. Install the current
 > project, then verify it with `kimi-auto-resume --version` and
-> `kimi-auto-resume --help`. Do not modify my system Python. If a direct install is
+> `kimi-auto-resume --help`. Run `kimi-auto-resume install` to enable transparent
+> global integration, open a fresh shell, and verify `type kimi` and `kimi --version`.
+> Confirm tmux is installed first. Do not modify my system Python. If a direct install is
 > unavailable, use pipx or an isolated virtual environment, and make sure
-> `kimi-auto-resume` works in a new terminal. Tell me the install location and the
+> the normal `kimi` command works in a new terminal. Tell me the install location and the
 > verification results when finished.
 
 ## Start using it
 
-Open the project where you want Kimi to work, then run:
+Open any project and start Kimi exactly as usual:
 
 ```sh
-kimi-auto-resume "Implement the feature, run tests, and verify the result."
+kimi
 ```
 
-That is it. Without a limit, it behaves like a normal Kimi task. When a limit is
-hit, it reads the reset time, waits, and resumes the **same Kimi session**.
+That is it. There is no per-project setup and no special task command. Interactive
+Kimi runs inside a transparent tmux session so they survive terminal disconnects.
+When a limit is hit, the monitor reads the reset time, waits, verifies that Kimi is
+still the foreground process, and submits a continuation message.
+
+Prompt mode is transparent too:
+
+```sh
+kimi --prompt "Implement the feature, run tests, and verify the result."
+```
+
+Kimi management commands such as `kimi login`, `kimi doctor`, `kimi web`, exports,
+and upgrades pass directly to the real Kimi executable.
+
+Transparent interactive recovery requires `tmux`. If it is unavailable, Kimi still
+starts normally and prints a warning, but that interactive session is not monitored.
+Monitor events are appended to `~/.kimi-auto-resume/monitor.log`.
 
 ## Common commands
 
 Resume a known Kimi session:
 
 ```sh
-kimi-auto-resume --session 01KIMI_SESSION_ID "Read the state and finish the remaining task."
+kimi --session 01KIMI_SESSION_ID
 ```
 
 You can run this even if the session has already hit its usage limit. The tool
-tries the session first; if it is still limited, it reads Kimi's reset time,
+monitors the resumed session; if it is still limited, it reads Kimi's reset time,
 waits, and automatically continues the **same session**:
 
 ```text
 Open session → still limited → wait for reset → continue the same session
 ```
 
-While waiting, it saves its state in `.kimi-auto-resume/state.json`. If the tool
-is stopped, you can continue later:
+For scripted prompt mode, recovery state is saved in `.kimi-auto-resume/state.json`.
+If the wrapper is stopped while waiting, you can continue later:
 
 ```sh
 kimi-auto-resume --resume-state
+```
+
+Disable transparent mode without uninstalling the Python package:
+
+```sh
+kimi-auto-resume uninstall
 ```
 
 If Kimi does not provide a reset time, the default wait is five hours. If you
@@ -103,6 +136,20 @@ kimi-auto-resume \
   --fallback-wait 604800 \
   "Read the state and finish the remaining task."
 ```
+
+Tune transient API-error recovery when needed:
+
+```sh
+kimi-auto-resume \
+  --overload-backoff 15,30,60,120 \
+  --overload-steady-wait 180 \
+  --overload-jitter 10 \
+  --max-overload-wait 3600 \
+  "Finish the task."
+```
+
+Detection is restricted to terminal error shapes near the end of failed Kimi
+output. A bare status number in code, such as `res.status(503)`, is not retried.
 
 Use a custom recovery prompt:
 
@@ -121,7 +168,7 @@ kimi-auto-resume \
   "Finish the task."
 ```
 
-Recovery state is stored inside the current project by default:
+Non-interactive recovery state is stored inside the current project by default:
 
 ```text
 .kimi-auto-resume/state.json
@@ -155,7 +202,8 @@ python3 -m venv .venv
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-The integration test simulates the full cycle: initial task → limit → wait → exact-session resume → completion.
+The tests cover quota recovery, exact-session resume, restart-safe waits,
+timezone-aware reset parsing, overload backoff/jitter, and false-positive guards.
 
 ## License
 

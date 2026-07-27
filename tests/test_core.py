@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
+from kimi_auto_resume.cli import main as cli_main
 from kimi_auto_resume.core import (
     RecoveryState,
     RunResult,
@@ -13,8 +15,10 @@ from kimi_auto_resume.core import (
     extract_session_id,
     find_latest_session_id,
     is_limit_error,
+    is_transient_error,
     parse_reset_time,
     recovery_loop,
+    transient_wait_seconds,
 )
 
 
@@ -26,6 +30,29 @@ class ParsingTests(unittest.TestCase):
         self.assertTrue(is_limit_error("Rate limit reached"))
         self.assertTrue(is_limit_error("本周期额度已用完"))
         self.assertFalse(is_limit_error("Task completed"))
+
+    def test_distinguishes_api_overload_from_subscription_limit(self):
+        output = "API Error: 429 temporarily limiting requests (not your usage limit)"
+        self.assertTrue(is_transient_error(output))
+        self.assertFalse(is_limit_error(output))
+        self.assertFalse(is_limit_error("API Error: 429 Rate limit reached"))
+
+    def test_transient_detection_is_anchored_to_live_tail(self):
+        stale = "API Error: 529 overloaded_error\n" + "\n".join(
+            f"normal output {index}" for index in range(25)
+        )
+        self.assertFalse(is_transient_error(stale))
+        self.assertFalse(is_transient_error("return res.status(503)"))
+        self.assertFalse(is_transient_error("document overloaded_error handling"))
+
+    def test_backoff_uses_schedule_steady_state_and_jitter(self):
+        options = {
+            "backoff_seconds": (30, 60),
+            "steady_seconds": 120,
+            "jitter_percent": 10,
+        }
+        self.assertEqual(transient_wait_seconds(0, **options, rand=lambda: 0.5), 30)
+        self.assertEqual(transient_wait_seconds(3, **options, rand=lambda: 1), 132)
 
     def test_extracts_current_kimi_resume_hint(self):
         output = "To resume this session: kimi -r ses_abc123\n"
@@ -45,6 +72,20 @@ class ParsingTests(unittest.TestCase):
     def test_parses_clock_and_moves_to_tomorrow(self):
         parsed = parse_reset_time("You've hit your limit · resets 9am", now=NOW)
         self.assertEqual(parsed, datetime(2026, 7, 26, 9, 0, tzinfo=timezone.utc))
+
+    def test_just_passed_reset_uses_grace_window(self):
+        parsed = parse_reset_time(
+            "usage limit resets 11:30",
+            now=NOW,
+        )
+        self.assertEqual(parsed, NOW)
+
+    def test_parses_iana_timezone(self):
+        parsed = parse_reset_time(
+            "usage limit resets 9pm (Asia/Shanghai)",
+            now=NOW,
+        )
+        self.assertEqual(parsed, datetime(2026, 7, 25, 13, 0, tzinfo=timezone.utc))
 
     def test_parses_duration(self):
         parsed = parse_reset_time("Please try again after 2h 30m", now=NOW)
@@ -73,6 +114,81 @@ class ParsingTests(unittest.TestCase):
 
 
 class RecoveryLoopTests(unittest.TestCase):
+    def test_transient_error_retries_with_separate_backoff_budget(self):
+        calls = []
+        results = iter(
+            [
+                RunResult(
+                    1,
+                    "API Error: 529 overloaded_error\n"
+                    "To resume this session: kimi -r ses_overload\n",
+                    "ses_overload",
+                ),
+                RunResult(0, "done", "ses_overload"),
+            ]
+        )
+        waits = []
+
+        def runner(command, *, workdir):
+            calls.append(list(command))
+            return next(results)
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            code = recovery_loop(
+                RecoveryState(directory, "initial", "resume"),
+                state_path=state_path,
+                kimi_binary="kimi",
+                extra_args=(),
+                max_resumes=0,
+                fallback_wait_seconds=60,
+                buffer_seconds=5,
+                overload_backoff_seconds=(30,),
+                overload_jitter_percent=0,
+                runner=runner,
+                sleeper=lambda reset, *, buffer_seconds: waits.append(
+                    (reset, buffer_seconds)
+                ),
+                session_finder=lambda _: None,
+                now=lambda: NOW,
+            )
+            saved = json.loads(state_path.read_text())
+
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[1][0:3], ["kimi", "--session", "ses_overload"])
+        self.assertEqual(calls[1][-1], "resume")
+        self.assertEqual(waits, [(NOW + timedelta(seconds=30), 0)])
+        self.assertEqual(saved["attempts"], 0)
+        self.assertEqual(saved["overload_attempts"], 1)
+        self.assertEqual(saved["overload_wait_seconds"], 30)
+
+    def test_transient_error_stops_at_cumulative_wait_cap(self):
+        def runner(command, *, workdir):
+            return RunResult(1, "API Error: 503 no healthy upstream", "ses_cap")
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            with self.assertRaisesRegex(RuntimeError, "cumulative wait limit"):
+                recovery_loop(
+                    RecoveryState(directory, "initial", "resume"),
+                    state_path=state_path,
+                    kimi_binary="kimi",
+                    extra_args=(),
+                    max_resumes=1,
+                    fallback_wait_seconds=60,
+                    buffer_seconds=0,
+                    overload_backoff_seconds=(30,),
+                    overload_jitter_percent=0,
+                    max_overload_wait_seconds=20,
+                    runner=runner,
+                    session_finder=lambda _: None,
+                    now=lambda: NOW,
+                )
+            saved = json.loads(state_path.read_text())
+
+        self.assertEqual(saved["status"], "overload_exhausted")
+        self.assertEqual(saved["overload_attempts"], 0)
+
     def test_successful_summary_mentioning_quota_is_not_retried(self):
         calls = []
         waits = []
@@ -247,6 +363,34 @@ class RecoveryLoopTests(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertEqual(commands[1][0:3], ["kimi", "--session", "session_from_index"])
+
+
+class CliStateTests(unittest.TestCase):
+    def test_interrupt_during_wait_preserves_resumable_status(self):
+        def interrupted_wait(state, **kwargs):
+            state.status = "overload_waiting"
+            state.reset_at = (NOW + timedelta(minutes=1)).timestamp()
+            state.save(kwargs["state_path"])
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            with patch("kimi_auto_resume.cli.shutil.which", return_value="/bin/kimi"), patch(
+                "kimi_auto_resume.cli.recovery_loop", side_effect=interrupted_wait
+            ):
+                code = cli_main(
+                    [
+                        "task",
+                        "--workdir",
+                        directory,
+                        "--state-file",
+                        str(state_path),
+                    ]
+                )
+            saved = json.loads(state_path.read_text())
+
+        self.assertEqual(code, 130)
+        self.assertEqual(saved["status"], "overload_waiting")
 
 
 if __name__ == "__main__":
